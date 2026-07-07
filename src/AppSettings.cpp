@@ -1,0 +1,816 @@
+/* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
+   License: GPLv3 */
+
+#include "base/Base.h"
+#include "base/File.h"
+#include "base/FileWatcher.h"
+#include "base/UITask.h"
+#include "base/Win.h"
+#include "base/Timer.h"
+
+#include "wingui/UIModels.h"
+
+#include "Settings.h"
+#include "Commands.h"
+#include "DisplayMode.h"
+#include "DocController.h"
+#include "EngineBase.h"
+#include "EngineAll.h"
+#include "SumatraConfig.h"
+#include "FileHistory.h"
+#include "GlobalPrefs.h"
+#include "SumatraPDF.h"
+#include "WindowTab.h"
+#include "MainWindow.h"
+#include "AppSettings.h"
+#include "AppTools.h"
+#include "Favorites.h"
+#include "Toolbar.h"
+#include "Translations.h"
+#include "Accelerators.h"
+#include "Theme.h"
+#include "TextToSpeech.h"
+
+#include <Notifications.h>
+
+// workaround for OnMenuExit
+// if this flag is set, CloseWindow will not save prefs before closing the window.
+bool gDontSaveSettings = false;
+
+static bool ApplyReadAloudVoiceFromSettings() {
+    if (!gGlobalPrefs) {
+        return false;
+    }
+
+    float speed = gGlobalPrefs->readAloudSpeed;
+    TtsSetSpeed(speed > 0 ? speed : 1.0f);
+
+    Str voiceId = gGlobalPrefs->readAloudVoiceId;
+    if (!voiceId) {
+        TtsSetVoiceById("");
+        return false;
+    }
+
+    if (!TtsSetVoiceById(voiceId)) {
+        logf("ApplyReadAloudVoiceFromSettings: voice '%s' not available, using system default\n", voiceId);
+        str::ReplaceWithCopy(&gGlobalPrefs->readAloudVoiceId, Str{});
+        TtsSetVoiceById("");
+        return true;
+    }
+    return false;
+}
+
+// SumatraPDF.cpp
+extern void RememberDefaultWindowPosition(MainWindow* win);
+
+static WatchedFile* gWatchedSettingsFile = nullptr;
+
+static HFONT gAppFont = nullptr;
+static HFONT gBiggerAppFont = nullptr;
+static HFONT gAppMenuFont = nullptr;
+static HFONT gSidebarLabelFont = nullptr;
+static HFONT gTreeFontEx[4] = {nullptr, nullptr, nullptr, nullptr};
+
+// TODO: if font sizes change, would need to re-layout the app
+static void ResetCachedFonts() {
+    // fonts are owned by the WinUtil font cache (freed via DeleteCreatedFonts),
+    // so just drop the references; old fonts stay valid for windows that
+    // still hold them (the exception is gAppMenuFont, which leaks here)
+    gAppFont = nullptr;
+    gBiggerAppFont = nullptr;
+    gAppMenuFont = nullptr;
+    gSidebarLabelFont = nullptr;
+    for (int i = 0; i < 4; i++) {
+        gTreeFontEx[i] = nullptr;
+    }
+}
+
+// number of weeks past since 2011-01-01
+static int GetWeekCount() {
+    SYSTEMTIME date20110101{};
+    date20110101.wYear = 2011;
+    date20110101.wMonth = 1;
+    date20110101.wDay = 1;
+    FILETIME origTime, currTime;
+    BOOL ok = SystemTimeToFileTime(&date20110101, &origTime);
+    ReportIf(!ok);
+    GetSystemTimeAsFileTime(&currTime);
+    return (currTime.dwHighDateTime - origTime.dwHighDateTime) / 1408;
+    // 1408 == (10 * 1000 * 1000 * 60 * 60 * 24 * 7) / (1 << 32)
+}
+
+static int cmpFloat(const void* a, const void* b) {
+    return *(float*)a < *(float*)b ? -1 : *(float*)a > *(float*)b ? 1 : 0;
+}
+
+TempStr GetSettingsFileNameTemp() {
+    return str::DupTemp("SumatraPDF-settings.txt");
+}
+
+// this could be virtual path when running in app store
+TempStr GetSettingsPathTemp() {
+    return GetPathInAppDataDirTemp(GetSettingsFileNameTemp());
+}
+
+static void setMin(int& i, int minVal) {
+    if (i < minVal) {
+        i = minVal;
+    }
+}
+
+static void SetCommandNameAndShortcut(CustomCommand* cmd, Str name, Str key) {
+    if (!cmd) {
+        return;
+    }
+    cmd->name = str::IsEmptyOrWhiteSpace(name) ? Str{} : str::Dup(name);
+    if (str::IsEmptyOrWhiteSpace(key)) {
+        return;
+    }
+    if (!IsValidShortcutString(key)) {
+        logf("SetCommandNameAndShortcut: '%s' is not a valid shortcut for '%s'\n", key, cmd->definition);
+        MaybeDelayedWarningNotification(fmt("'%s' is not a valid shortcut for '%s'", key, cmd->definition));
+        return;
+    }
+    cmd->key = str::Dup(key);
+}
+
+/* for every selection handler defined by user in advanced settings, create
+    a command that will be inserted into a menu item */
+static void CreateSelectionHandlerCommands() {
+    if (!HasPermission(Perm::InternetAccess) || !HasPermission(Perm::CopySelection)) {
+        // TODO: when we add exe handlers, only filter the URL ones
+        return;
+    }
+
+    for (auto& sh : *gGlobalPrefs->selectionHandlers) {
+        if (!sh || !sh->url || !sh->name) {
+            // can happen for bad selection handler definition
+            continue;
+        }
+        if (str::IsEmptyOrWhiteSpace(sh->url) || str::IsEmptyOrWhiteSpace(sh->name)) {
+            continue;
+        }
+
+        CommandArg* args = NewStringArg(kCmdArgURL, sh->url);
+        auto cmd = CreateCustomCommand(sh->url, CmdSelectionHandler, args);
+        SetCommandNameAndShortcut(cmd, sh->name, sh->key);
+    }
+}
+
+static void CreateExternalViewersCommands() {
+    for (ExternalViewer* ev : *gGlobalPrefs->externalViewers) {
+        if (!ev || str::IsEmptyOrWhiteSpace(ev->commandLine)) {
+            continue;
+        }
+        CommandArg* args = NewStringArg(kCmdArgCommandLine, ev->commandLine);
+        if (!str::IsEmptyOrWhiteSpace(ev->filter)) {
+            auto arg = NewStringArg(kCmdArgFilter, ev->filter);
+            InsertArg(&args, arg);
+        }
+        if (!str::IsEmptyOrWhiteSpace(ev->toolbarText)) {
+            auto arg = NewStringArg(kCmdArgToolbarText, ev->toolbarText);
+            InsertArg(&args, arg);
+        }
+        if (!str::IsEmptyOrWhiteSpace(ev->toolbarSvgIcon)) {
+            auto arg = NewStringArg(kCmdArgToolbarSvgIcon, ev->toolbarSvgIcon);
+            InsertArg(&args, arg);
+        }
+        auto cmd = CreateCustomCommand("", CmdViewWithExternalViewer, args);
+        SetCommandNameAndShortcut(cmd, ev->name, ev->key);
+    }
+}
+
+static void CreateZoomCommands() {
+    auto prefs = gGlobalPrefs;
+    delete prefs->zoomLevelsCmdIds;
+    int n = len(*prefs->zoomLevels);
+    if (n <= 0) {
+        return;
+    }
+    Vec<int>* cmdIds = new Vec<int>(n);
+    prefs->zoomLevelsCmdIds = cmdIds;
+    for (int i = 0; i < n; i++) {
+        float zoomLevel = (*prefs->zoomLevels)[i];
+        CommandArg* arg = NewFloatArg(kCmdArgLevel, zoomLevel);
+        auto cmd = CreateCustomCommand("CmdZoomCustom", CmdZoomCustom, arg);
+        cmdIds->InsertAt(i, cmd->id);
+    }
+}
+
+static void CreateCustomShortcuts() {
+    for (Shortcut* shortcut : *gGlobalPrefs->shortcuts) {
+        auto cmd = CreateCommandFromDefinition(shortcut->cmd);
+        if (!cmd) {
+            continue;
+        }
+        // if command already has a key bound (from a previous shortcut entry),
+        // create a separate command so both shortcuts work
+        if (cmd->key && !str::IsEmptyOrWhiteSpace(shortcut->key)) {
+            cmd = CreateCustomCommand(shortcut->cmd, cmd->origId, nullptr);
+        }
+        shortcut->cmdId = cmd->id;
+        SetCommandNameAndShortcut(cmd, shortcut->name, shortcut->key);
+    }
+}
+
+/* Caller needs to CleanUpSettings() */
+void ApplySettingsToOpenWindows() {
+    for (MainWindow* win : gWindows) {
+        // RelayoutFrame skips when lastLayoutState is unchanged, but toolbar
+        // size/font are not part of that snapshot (see issue #5136).
+        win->lastLayoutState = {};
+        ReCreateToolbar(win);
+        RelayoutWindow(win);
+        ToolbarUpdateStateForWindow(win, true);
+        UpdateFindbox(win);
+        if (win->hwndReBar && win->isToolbarVisible) {
+            RedrawWindow(win->hwndReBar, nullptr, nullptr,
+                         RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+        win->RedrawAll(true);
+    }
+}
+
+bool LoadSettings() {
+    ReportIf(gGlobalPrefs);
+
+    auto timeStart = TimeGet();
+
+    GlobalPrefs* gprefs = nullptr;
+    TempStr settingsPath = GetSettingsPathTemp();
+    {
+        Str prefsData = file::ReadFile(settingsPath);
+
+        gGlobalPrefs = NewGlobalPrefs(prefsData);
+        ReportIf(!gGlobalPrefs);
+        gprefs = gGlobalPrefs;
+        str::Free(prefsData);
+    }
+
+    // takes effect for PDFs loaded after this (startup, and on settings reload)
+    EngineMupdfSetDisableJavaScript(gGlobalPrefs->disableJavaScript);
+    EngineMupdfSetAllowExternalImages(gGlobalPrefs->allowExternalImages);
+
+    if (trans::ValidateLangCode(gprefs->uiLanguage)) {
+        SetCurrentLang(gprefs->uiLanguage);
+    } else {
+        // guess the ui language on first start
+        str::ReplaceWithCopy(&gprefs->uiLanguage, trans::DetectUserLang());
+    }
+
+    gprefs->lastPrefUpdate = file::GetModificationTime(settingsPath);
+    gprefs->defaultDisplayModeEnum = DisplayModeFromString(gprefs->defaultDisplayMode, DisplayMode::Automatic);
+    gprefs->defaultZoomFloat = ZoomFromString(gprefs->defaultZoom, kZoomActualSize);
+    ReportIf(!IsValidZoom(gprefs->defaultZoomFloat));
+    if (gprefs->imageUI.defaultZoom) {
+        gprefs->imageUI.defaultZoomFloat = ZoomFromString(gprefs->imageUI.defaultZoom, 0);
+    }
+
+    int weekDiff = GetWeekCount() - gprefs->openCountWeek;
+    gprefs->openCountWeek = GetWeekCount();
+    if (weekDiff > 0) {
+        // "age" openCount statistics (cut in in half after every week)
+        for (FileState* fs : *gprefs->fileStates) {
+            fs->openCount >>= weekDiff;
+        }
+    }
+
+    // make sure that zoom levels are in the order expected by DisplayModel
+    gprefs->zoomLevels->Sort(cmpFloat);
+    while (len(*gprefs->zoomLevels) > 0 && (*gprefs->zoomLevels)[0] < kZoomMin) {
+        gprefs->zoomLevels->PopAt(0);
+    }
+    while (len(*gprefs->zoomLevels) > 0 && gprefs->zoomLevels->Last() > kZoomMax) {
+        gprefs->zoomLevels->Pop();
+    }
+
+    // sanitize WindowMargin and PageSpacing values
+    // https://github.com/sumatrapdfreader/sumatrapdf/issues/1899
+    {
+        auto&& m = gprefs->fixedPageUI.windowMargin;
+        setMin(m.bottom, 0);
+        setMin(m.top, 0);
+        setMin(m.left, 0);
+        setMin(m.right, 0);
+    }
+    {
+        auto&& m = gprefs->comicBookUI.windowMargin;
+        setMin(m.bottom, 0);
+        setMin(m.top, 0);
+        setMin(m.left, 0);
+        setMin(m.right, 0);
+    }
+    {
+        auto&& s = gprefs->fixedPageUI.pageSpacing;
+        setMin(s.dx, 0);
+        setMin(s.dy, 0);
+    }
+    {
+        auto&& s = gprefs->comicBookUI.pageSpacing;
+        setMin(s.dx, 0);
+        setMin(s.dy, 0);
+    }
+    // 0 means "not set, use system DPI"; users have been seen setting -1,
+    // which would propagate as a negative DPI and break zoom calculations
+    setMin(gprefs->customScreenDPI, 0);
+    setMin(gprefs->tabWidth, 60);
+    setMin(gprefs->sidebarDx, 0);
+    setMin(gprefs->tocDy, 0);
+    setMin(gprefs->treeFontSize, 0);
+    if (gprefs->toolbarSize == 0) {
+        gprefs->toolbarSize = 18; // same as kDefaultIconSize in Toolbar.cpp
+    }
+    setMinMax(gprefs->toolbarSize, 8, 64);
+    setMinMax(gprefs->annotations.freeTextOpacity, 0, 100);
+
+    if (SeqStrIndexIS(gScrollbarModeNames, gprefs->scrollbars) < 0) {
+        str::ReplaceWithCopy(&gprefs->scrollbars, "windows");
+    }
+
+    // toolbar mode: if unset/invalid, derive from the legacy showToolbar bool
+    // so existing settings (ShowToolbar = false) keep working
+    if (SeqStrIndexIS(gToolbarModeNames, gprefs->toolbar) < 0) {
+        str::ReplaceWithCopy(&gprefs->toolbar, gprefs->showToolbar ? "show" : "hide");
+    } else {
+        // keep the legacy bool consistent with the mode
+        gprefs->showToolbar = !str::EqI(gprefs->toolbar, "hide");
+    }
+
+    if (SeqStrIndexIS(gToolbarPositionNames, gprefs->toolbarPosition) < 0) {
+        str::ReplaceWithCopy(&gprefs->toolbarPosition, "top");
+    }
+
+    if (!gprefs->treeFontName) {
+        gprefs->treeFontName = StrL("automatic");
+    }
+
+    // drop file states without a path: they can't be opened, found by path
+    // or shown as a thumbnail, so they're useless and would render as blank
+    // thumbnails on the home page
+    {
+        Vec<FileState*>* fileStates = gprefs->fileStates;
+        for (int i = len(*fileStates) - 1; i >= 0; i--) {
+            FileState* fs = (*fileStates)[i];
+            if (len(fs->filePath) == 0) {
+                fileStates->RemoveAt(i);
+                DeleteFileState(fs);
+            }
+        }
+    }
+    gFileHistory.UpdateStatesSource(gprefs->fileStates);
+    //    auto fontName = ToWStrTemp(gprefs->fixedPageUI.ebookFontName);
+    //    SetDefaultEbookFont(fontName.Get(), gprefs->fixedPageUI.ebookFontSize);
+
+    ResetCachedFonts();
+
+    // re-create commands
+    FreeCustomCommands();
+    // Note: some are also created in ReCreateSumatraAcceleratorTable()
+    CreateZoomCommands();
+    CreateThemeCommands();
+    CreateExternalViewersCommands();
+    CreateSelectionHandlerCommands();
+    CreateCustomShortcuts();
+
+    // re-create accelerators
+    FreeAcceleratorTables();
+    CreateSumatraAcceleratorTable();
+
+    SetCurrentThemeFromSettings();
+    ApplySettingsToOpenWindows();
+    bool readAloudVoiceCleared = ApplyReadAloudVoiceFromSettings();
+
+    if (!file::Exists(settingsPath)) {
+        SaveSettings();
+    } else if (readAloudVoiceCleared) {
+        SaveSettings();
+    }
+
+    logf("LoadSettings('%s') took %.2f ms\n", settingsPath, TimeSinceInMs(timeStart));
+    return true;
+}
+
+static TabState* CloneTabState(const TabState* src) {
+    TabState* dst = (TabState*)AllocStruct<TabState>();
+    str::ReplaceWithCopy(&dst->filePath, src->filePath);
+    str::ReplaceWithCopy(&dst->displayMode, src->displayMode);
+    dst->pageNo = src->pageNo;
+    str::ReplaceWithCopy(&dst->zoom, src->zoom);
+    dst->rotation = src->rotation;
+    dst->scrollPos = src->scrollPos;
+    dst->showToc = src->showToc;
+    dst->tocState = new Vec<int>(*src->tocState);
+    return dst;
+}
+
+static SessionData* CloneSessionData(const SessionData* src) {
+    SessionData* dst = NewSessionData();
+    dst->tabIndex = src->tabIndex;
+    dst->windowState = src->windowState;
+    dst->windowPos = src->windowPos;
+    dst->sidebarDx = src->sidebarDx;
+    for (TabState* ts : *src->tabStates) {
+        dst->tabStates->Append(CloneTabState(ts));
+    }
+    return dst;
+}
+
+// session snapshot loaded at startup. Also the source of state for re-saving
+// not-yet-loaded (lazy) tabs, kept mirroring the live session by
+// SyncInitialSessionData() so it never carries closed-window entries.
+Vec<SessionData*>* gInitialSessionData = nullptr;
+
+// find the saved state for a lazy tab by file path. Because gInitialSessionData
+// is kept in sync with the live session, this never matches a closed window;
+// per-tab disambiguation (e.g. same file in two windows) comes from the more
+// reliable tab->tabState, which RememberSessionState prefers.
+static TabState* FindSessionTabState(Str fp) {
+    if (!gInitialSessionData) {
+        return nullptr;
+    }
+    for (SessionData* psd : *gInitialSessionData) {
+        for (TabState* pts : *psd->tabStates) {
+            if (str::Eq(pts->filePath, fp)) {
+                return pts;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// lazy tabs borrow tab->tabState from gInitialSessionData. After we replace that
+// snapshot, repoint those pointers so the next SaveSettings() does not clone freed
+// TabState objects
+static void RefreshLazyTabStatePointers() {
+    if (!gInitialSessionData) {
+        return;
+    }
+    int sdIdx = 0;
+    for (MainWindow* win : gWindows) {
+        bool hasFileTab = false;
+        for (WindowTab* tab : win->Tabs()) {
+            if (tab->filePath) {
+                hasFileTab = true;
+                break;
+            }
+        }
+        if (!hasFileTab) {
+            continue;
+        }
+        if (sdIdx >= len(*gInitialSessionData)) {
+            break;
+        }
+        SessionData* sd = (*gInitialSessionData)[sdIdx++];
+        int tsIdx = 0;
+        for (WindowTab* tab : win->Tabs()) {
+            if (!tab->filePath) {
+                continue;
+            }
+            if (tsIdx >= len(*sd->tabStates)) {
+                break;
+            }
+            if (!tab->ctrl && tab->tabState) {
+                tab->tabState = (*sd->tabStates)[tsIdx];
+            }
+            tsIdx++;
+        }
+    }
+}
+
+// keep gInitialSessionData mirroring the just-saved live session, so re-saving
+// not-yet-loaded tabs never feeds stale state from a closed window back into the
+// saved session (fixes #5668). Call after RememberSessionState().
+static void SyncInitialSessionData() {
+    if (!gInitialSessionData) {
+        return;
+    }
+    FreeSessionDataVec(gInitialSessionData);
+    for (SessionData* sd : *gGlobalPrefs->sessionData) {
+        gInitialSessionData->Append(CloneSessionData(sd));
+    }
+    RefreshLazyTabStatePointers();
+}
+
+static void RememberSessionState() {
+    Vec<SessionData*>* sessionState = gGlobalPrefs->sessionData;
+    FreeSessionDataVec(sessionState);
+
+    if (!SettingsRememberOpenedFiles()) {
+        return;
+    }
+
+    for (auto* win : gWindows) {
+        SessionData* windowState = NewSessionData();
+        for (WindowTab* tab : win->Tabs()) {
+            if (!tab->filePath) {
+                // home page tab
+                continue;
+            }
+            Str fp = tab->filePath;
+            if (!tab->ctrl) {
+                // file not loaded into a tab (lazy loading, or a placeholder for
+                // a missing file). Prefer the tab's own remembered state -- it's
+                // authoritative and disambiguates the same file open in multiple
+                // windows -- and only fall back to the (in-sync) startup snapshot.
+                TabState* src = tab->tabState;
+                if (!src) {
+                    src = FindSessionTabState(fp);
+                }
+                if (src) {
+                    windowState->tabStates->Append(CloneTabState(src));
+                } else {
+                    logf("RememberSessionState: didn't find state for file '%s'\n", fp ? fp : StrL("(none)"));
+                }
+                continue;
+            }
+            FileState* fs = NewFileState(fp);
+            tab->ctrl->GetDisplayState(fs);
+            fs->showToc = tab->showToc;
+            *fs->tocState = tab->tocState;
+            TabState* ts = NewTabState(fs);
+            windowState->tabStates->Append(ts);
+            DeleteFileState(fs);
+        }
+        if (len(*windowState->tabStates) == 0) {
+            FreeSessionData(windowState);
+            continue;
+        }
+        windowState->tabIndex = win->GetTabIdx(win->CurrentTab()) + 1;
+        if (windowState->tabIndex < 0) {
+            windowState->tabIndex = 0;
+        }
+        // TODO: allow recording this state without changing gGlobalPrefs
+        RememberDefaultWindowPosition(win);
+        windowState->windowState = gGlobalPrefs->windowState;
+        windowState->windowPos = gGlobalPrefs->windowPos;
+        windowState->sidebarDx = gGlobalPrefs->sidebarDx;
+        sessionState->Append(windowState);
+    }
+}
+
+// called whenever global preferences change or a file is
+// added or removed from gFileHistory (in order to keep
+// the list of recently opened documents in sync)
+bool SaveSettings() {
+    if (gForTesting) {
+        // started with -for-testing for ad-hoc testing: don't modify
+        // the settings of the tester
+        return true;
+    }
+    if (gDontSaveSettings) {
+        // if we are exiting the application by File->Exit,
+        // OnMenuExit will have called SaveSettings() already
+        // and we skip the call here to avoid saving incomplete session info
+        // (because some windows might have been closed already)
+        return true;
+    }
+
+    // don't save preferences without the proper permission
+    if (!HasPermission(Perm::SavePreferences)) {
+        return false;
+    }
+    logf("SaveSettings\n");
+    // update display states for all tabs
+    // we snapshot the list because SaveSettings() can be called re-entrantly
+    // (e.g. from LoadDocumentFinish while other documents are still loading/closing)
+    for (MainWindow* win : gWindows) {
+        Vec<WindowTab*> tabs = win->Tabs();
+        for (WindowTab* tab : tabs) {
+            UpdateTabFileDisplayStateForTab(tab);
+        }
+    }
+    RememberSessionState();
+    SyncInitialSessionData();
+
+    // remove entries which should (no longer) be remembered
+    gFileHistory.Purge(!gGlobalPrefs->rememberStatePerDocument);
+    // update display mode and zoom fields from internal values
+    str::ReplaceWithCopy(&gGlobalPrefs->defaultDisplayMode, DisplayModeToString(gGlobalPrefs->defaultDisplayModeEnum));
+    ZoomToString(&gGlobalPrefs->defaultZoom, gGlobalPrefs->defaultZoomFloat, nullptr);
+    if (gGlobalPrefs->imageUI.defaultZoomFloat != 0) {
+        ZoomToString(&gGlobalPrefs->imageUI.defaultZoom, gGlobalPrefs->imageUI.defaultZoomFloat, nullptr);
+    }
+
+    TempStr path = GetSettingsPathTemp();
+    ReportIf(!path);
+    if (!path) {
+        return false;
+    }
+    TempStr prevPrefs = file::ReadFileWithArena(path, GetTempArena());
+    Str prefs = SerializeGlobalPrefs(gGlobalPrefs, prevPrefs);
+    AutoCall freePrefs((void (*)(Str))str::Free, prefs);
+    ReportIf(len(prefs) == 0);
+    if (len(prefs) == 0) {
+        return false;
+    }
+
+    // only save if anything's changed at all
+    if (prevPrefs.len == prefs.len && str::Eq(prefs, prevPrefs)) {
+        return true;
+    }
+
+    WatchedFileSetIgnore(gWatchedSettingsFile, true);
+    bool ok = file::WriteFile(path, prefs);
+    if (ok) {
+        gGlobalPrefs->lastPrefUpdate = file::GetModificationTime(path);
+    }
+    WatchedFileSetIgnore(gWatchedSettingsFile, false);
+    return ok;
+}
+
+// refresh the preferences when a different SumatraPDF process saves them
+// or if they are edited by the user using a text editor
+static void ReloadSettings() {
+    TempStr settingsPath = GetSettingsPathTemp();
+    if (!file::Exists(settingsPath)) {
+        return;
+    }
+
+    // make sure that the settings file is readable - else wait
+    // a short while to prevent accidental data loss
+    // this is triggered when e.g. saving the file with VS Code
+    bool ok = false;
+    for (int i = 0; !ok && i < 5; i++) {
+        Sleep(200);
+        Str prefsData = file::ReadFile(settingsPath);
+        if (prefsData.len > 0) {
+            ok = true;
+            str::Free(prefsData);
+        } else {
+            logf("ReloadSettings: failed to load '%s', i=%d\n", settingsPath, i);
+        }
+    }
+    if (!ok) {
+        return;
+    }
+
+    FILETIME time = file::GetModificationTime(settingsPath);
+    if (FileTimeEq(time, gGlobalPrefs->lastPrefUpdate)) {
+        return;
+    }
+
+    TempStr uiLanguage = str::DupTemp(gGlobalPrefs->uiLanguage);
+    bool showToolbar = gGlobalPrefs->showToolbar;
+
+    gFileHistory.UpdateStatesSource(nullptr);
+    CleanUpSettings();
+
+    ok = LoadSettings();
+    ReportIf(!ok || !gGlobalPrefs);
+
+    // TODO: about window doesn't have to be at position 0
+    if (len(gWindows) > 0 && gWindows[0]->IsCurrentTabAbout()) {
+        MainWindow* win = gWindows[0];
+        win->DeleteToolTip();
+        DeleteVecMembers(win->staticLinks);
+        win->RedrawAll(true);
+    }
+
+    if (!str::Eq(uiLanguage, gGlobalPrefs->uiLanguage)) {
+        SetCurrentLanguageAndRefreshUI(gGlobalPrefs->uiLanguage);
+    }
+
+    for (MainWindow* win : gWindows) {
+        if (gGlobalPrefs->showToolbar != showToolbar) {
+            ShowOrHideToolbar(win);
+        }
+        UpdateFavoritesTree(win);
+        UpdateControlsColors(win);
+    }
+
+    UpdateDocumentColors();
+    UpdateFixedPageScrollbarsVisibility();
+}
+
+void CleanUpSettings() {
+    DeleteGlobalPrefs(gGlobalPrefs);
+    gGlobalPrefs = nullptr;
+}
+
+static void SchedulePrefsReload() {
+    auto fn = MkFunc0Void(ReloadSettings);
+    uitask::Post(fn, "TaskReloadSettings");
+}
+
+void RegisterSettingsForFileChanges() {
+    if (!HasPermission(Perm::SavePreferences)) {
+        return;
+    }
+
+    ReportIf(gWatchedSettingsFile); // only call me once
+    TempStr path = GetSettingsPathTemp();
+    auto fn = MkFunc0Void(SchedulePrefsReload);
+    gWatchedSettingsFile = FileWatcherSubscribe(path, fn, true);
+}
+
+void UnregisterSettingsForFileChanges() {
+    FileWatcherUnsubscribe(gWatchedSettingsFile);
+    gWatchedSettingsFile = nullptr;
+}
+
+constexpr int kMinFontSize = 9;
+
+int GetAppFontSize() {
+    auto fntSize = gGlobalPrefs->uIFontSize;
+    if (fntSize < kMinFontSize) {
+        // match the menu font so tabs/toolbar text scale like native menus
+        fntSize = GetAppMenuFontSize();
+    }
+    return fntSize;
+}
+
+HFONT GetAppFont() {
+    if (gAppFont) {
+        return gAppFont;
+    }
+    auto fntSize = GetAppFontSize();
+    gAppFont = GetUserGuiFont("auto", fntSize);
+    return gAppFont;
+}
+
+constexpr int kMinBiggerFontSize = 14;
+
+// if user provided font size, we use that
+// otherwise we return 1.2x of default font size but no smaller than 14
+static int GetAppBiggerFontSize() {
+    int fntSize = gGlobalPrefs->uIFontSize;
+    if (fntSize < kMinFontSize) {
+        fntSize = GetAppMenuFontSize();
+        fntSize = (fntSize * 12) / 10;
+        if (fntSize < kMinBiggerFontSize) {
+            fntSize = kMinBiggerFontSize;
+        }
+    }
+    return fntSize;
+}
+
+HFONT GetAppBiggerFont() {
+    if (gBiggerAppFont) {
+        return gBiggerAppFont;
+    }
+    gBiggerAppFont = GetDefaultGuiFontOfSize(GetAppBiggerFontSize());
+    return gBiggerAppFont;
+}
+
+HFONT GetAppTreeFont() {
+    return GetAppTreeFontEx(false, false);
+}
+
+HFONT GetAppTreeFontEx(bool bold, bool italic) {
+    int idx = (bold ? 1 : 0) | (italic ? 2 : 0);
+    if (gTreeFontEx[idx]) {
+        return gTreeFontEx[idx];
+    }
+    int fntSize = gGlobalPrefs->treeFontSize;
+    if (fntSize < kMinFontSize) {
+        fntSize = gGlobalPrefs->uIFontSize;
+    }
+    if (fntSize < kMinFontSize) {
+        fntSize = GetAppMenuFontSize();
+    }
+    Str fntNameUser = gGlobalPrefs->treeFontName;
+    gTreeFontEx[idx] = GetUserGuiFontEx(fntNameUser, fntSize, bold, italic);
+    return gTreeFontEx[idx];
+}
+
+HFONT GetAppSidebarLabelFont() {
+    if (gSidebarLabelFont) {
+        return gSidebarLabelFont;
+    }
+    gSidebarLabelFont = GetUserGuiFontEx(nullptr, GetAppBiggerFontSize(), true, false);
+    return gSidebarLabelFont;
+}
+
+int GetAppMenuFontSize() {
+    NONCLIENTMETRICS ncm{};
+    ncm.cbSize = sizeof(ncm);
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+    int fntSize = std::abs(ncm.lfMenuFont.lfHeight);
+    if (gGlobalPrefs->uIFontSize >= kMinFontSize) {
+        fntSize = gGlobalPrefs->uIFontSize;
+    }
+    return fntSize;
+}
+
+HFONT GetAppMenuFont() {
+    if (gAppMenuFont) {
+        return gAppMenuFont;
+    }
+    NONCLIENTMETRICS ncm{};
+    ncm.cbSize = sizeof(ncm);
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+    int fntSize = GetAppMenuFontSize();
+    ncm.lfMenuFont.lfHeight = -fntSize;
+    gAppMenuFont = CreateFontIndirectW(&ncm.lfMenuFont);
+    return gAppMenuFont;
+}
+
+bool IsMenuFontSizeDefault() {
+    auto fntSize = gGlobalPrefs->uIFontSize;
+    return fntSize < kMinFontSize;
+}
+
+bool IsAppFontSizeDefault() {
+    auto fntSize = gGlobalPrefs->uIFontSize;
+    return fntSize < kMinFontSize;
+}
